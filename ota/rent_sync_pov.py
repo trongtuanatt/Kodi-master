@@ -35,6 +35,10 @@ OTA_MANIFEST_URLS = [
     "https://kodi.399688.xyz/ota/manifest.json",
     "https://raw.githubusercontent.com/trongtuanatt/Kodi-master/main/ota/manifest.json",
 ]
+OTA_ALLOWED_PREFIXES = (
+    "https://kodi.399688.xyz/ota/",
+    "https://raw.githubusercontent.com/trongtuanatt/Kodi-master/main/ota/",
+)
 OTA_CHECK_INTERVAL_SEC = 6 * 3600
 AIO_SUB_WORKER = 'https://aioaddon.trongtuanatt.workers.dev'
 BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
@@ -148,6 +152,49 @@ def get_customer_code():
         return ""
 
 
+def _http_get_verified_json(url, timeout=8):
+    """P0-6: Bắt buộc xác thực chứng chỉ TLS chuẩn cho OTA & đồng bộ Key Debrid (chống MITM/RCE!)."""
+    if not str(url or "").lower().startswith("https://"):
+        raise RuntimeError("Refused non-HTTPS security endpoint")
+    headers = {"User-Agent": BROWSER_UA, "Accept": "application/json"}
+    try:
+        import requests
+        r = requests.get(url, headers=headers, timeout=timeout, verify=True)
+        if 200 <= r.status_code < 300:
+            return r.json()
+        if r.status_code >= 400:
+            raise RuntimeError(f"HTTP Error {r.status_code}: {r.reason or 'Server Error'}")
+    except RuntimeError:
+        raise
+    except Exception:
+        pass
+    req = urllib.request.Request(url, headers=headers)
+    ctx = ssl.create_default_context()
+    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _http_get_verified_bytes(url, timeout=10):
+    """P0-6: Tải payload OTA qua HTTPS xác thực TLS nghiêm ngặt (không fallback unverified, không qua sub-proxy!)."""
+    if not str(url or "").lower().startswith("https://"):
+        return b""
+    headers = {"User-Agent": BROWSER_UA, "Accept": "*/*"}
+    try:
+        import requests
+        r = requests.get(url, headers=headers, timeout=timeout, verify=True)
+        if 200 <= r.status_code < 300 and r.content:
+            return r.content
+    except Exception:
+        pass
+    try:
+        req = urllib.request.Request(url, headers=headers)
+        ctx = ssl.create_default_context()
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            return resp.read()
+    except Exception:
+        return b""
+
+
 def _http_get_json(url, timeout=8):
     headers = {"User-Agent": BROWSER_UA, "Accept": "application/json"}
     try:
@@ -211,7 +258,7 @@ def _fetch_sync_with_fallback(primary_server, customer_code, report_dead=False):
     for srv in candidates:
         url = f"{srv}/kodi-sync?{q}"
         try:
-            data = _http_get_json(url, timeout=8)
+            data = _http_get_verified_json(url, timeout=8)
             if isinstance(data, dict):
                 last_data = data
                 used_server = srv
@@ -422,7 +469,7 @@ def _maybe_auto_update_rent_sync(profile, force_check=False):
             manifest = None
             for m_url in OTA_MANIFEST_URLS:
                 try:
-                    cand = _http_get_json(m_url, timeout=6)
+                    cand = _http_get_verified_json(m_url, timeout=6)
                     if isinstance(cand, dict) and isinstance(cand.get("addons"), dict):
                         manifest = cand
                         break
@@ -467,11 +514,14 @@ def _maybe_auto_update_rent_sync(profile, force_check=False):
             if cur_sha == target_sha:
                 return
 
-            dl_urls = [u for u in (entry.get("rent_sync_url"), entry.get("rent_sync_fallback_url")) if u]
+            dl_urls = [
+                u for u in (entry.get("rent_sync_url"), entry.get("rent_sync_fallback_url"))
+                if isinstance(u, str) and any(u.startswith(pfx) for pfx in OTA_ALLOWED_PREFIXES)
+            ]
             new_bytes = b""
             for dl_u in dl_urls:
                 try:
-                    raw = _http_get_bytes(dl_u, timeout=10)
+                    raw = _http_get_verified_bytes(dl_u, timeout=10)
                     if raw and hashlib.sha256(raw).hexdigest().lower() == target_sha:
                         new_bytes = raw
                         break

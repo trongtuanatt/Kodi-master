@@ -1,28 +1,28 @@
 {
-  "version": "2612241024",
-  "generated_at": 1798107856,
+  "version": "2612250819",
+  "generated_at": 1798186744,
   "repo_zip_url": "https://kodi.399688.xyz/repository.debridvip-1.0.0.zip",
   "addons": {
     "pov": {
       "addon_id": "plugin.video.pov",
-      "addon_version": "6.10.05.2612241024",
-      "sha256": "83bfc2429302179591e4338b6f78cf1294b1e0a55534159d0141e5813866d2a6",
+      "addon_version": "6.10.05.2612250819",
+      "sha256": "967936895d74d31b811b05bff8c4cd88e299fc5cdd342fe7c10dc604c6cfc98a",
       "rent_sync_url": "https://kodi.399688.xyz/ota/rent_sync_pov.py",
       "rent_sync_fallback_url": "https://raw.githubusercontent.com/trongtuanatt/Kodi-master/main/ota/rent_sync_pov.py",
       "zip_url": "https://kodi.399688.xyz/plugin.video.pov-6.10.05-fix-fpt_CloudMaster.zip"
     },
     "torus": {
       "addon_id": "plugin.video.torus",
-      "addon_version": "1.3.2.2612241024",
-      "sha256": "6ec2ece65ca66aff5f3aadc42c306998e754772e38c6bbcc473271fde205fc53",
+      "addon_version": "1.3.2.2612250819",
+      "sha256": "30af8be3ae42d3d7442543cc77f6c44f5737c7d2702e206e6da7a0fc2f1b7a6f",
       "rent_sync_url": "https://kodi.399688.xyz/ota/rent_sync_torus.py",
       "rent_sync_fallback_url": "https://raw.githubusercontent.com/trongtuanatt/Kodi-master/main/ota/rent_sync_torus.py",
       "zip_url": "https://kodi.399688.xyz/plugin.video.torus-1.3.2_CloudMaster.zip"
     },
     "umbrella": {
       "addon_id": "plugin.video.umbrella",
-      "addon_version": "6.7.92.2612241024",
-      "sha256": "8def397cd18a93e47420f15dcffacaf9cce46e366cc3794c9e9bf7340444ddb4",
+      "addon_version": "6.7.92.2612250819",
+      "sha256": "dab2abf3dd24e59c558e6eaf24ac4a4e6bafc869339b29e6d2ae0d03db17f592",
       "rent_sync_url": "https://kodi.399688.xyz/ota/rent_sync_umbrella.py",
       "rent_sync_fallback_url": "https://raw.githubusercontent.com/trongtuanatt/Kodi-master/main/ota/rent_sync_umbrella.py",
       "zip_url": "https://kodi.399688.xyz/plugin.video.umbrella_CloudMaster.zip"
