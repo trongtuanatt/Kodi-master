@@ -1,37 +1,37 @@
 {
-  "version": "2612270849",
-  "build_seq": 2612270849,
+  "version": "2612271012",
+  "build_seq": 2612271012,
   "ed25519_pubkey": "4e0947b8276dfa2cceb28b55b07de1cf3640b33e661b4cfce0e21645fbcc03d0",
   "signed": true,
-  "generated_at": 1798361365,
+  "generated_at": 1798366358,
   "repo_zip_url": "https://kodi.399688.xyz/repository.debridvip-1.0.0.zip",
   "addons": {
     "pov": {
       "addon_id": "plugin.video.pov",
-      "addon_version": "6.10.06.2612270849",
-      "build_seq": 2612270849,
-      "sha256": "e5917c4e17679edec487e095e0046148ef6cd56ee4724e943f2af679512f3c9f",
+      "addon_version": "6.10.06.2612271012",
+      "build_seq": 2612271012,
+      "sha256": "a6635a9575820e175e8285388dbe7385d9d341e76179f6f99ff7ecdb0c4fc85b",
       "rent_sync_url": "https://kodi.399688.xyz/ota/rent_sync_pov.py",
       "zip_url": "https://kodi.399688.xyz/plugin.video.pov-6.10.06_CloudMaster.zip",
-      "sig_ed25519": "c0a29da8c6b151dbdf5f652d513c4ba5f61cc443383d4b8ac0c900aad98710c49aff5cc6168e5839bfc7d7beb799d8e9fd4d60e1d4d717c180804893619a820a"
+      "sig_ed25519": "93382646f386cc39819e9d2e32e73d94e5e0bbf8448079fe9b26070c80c41e8315242d22a31fbe8fb353edc296e8b47387bf3b68047d3b85197c6fd55d344701"
     },
     "torus": {
       "addon_id": "plugin.video.torus",
-      "addon_version": "1.3.2.2612270849",
-      "build_seq": 2612270849,
-      "sha256": "7d5b12c15342606e36bfb65e89d5a410c9ff1ec3f3054c9c42abe49e45efab3c",
+      "addon_version": "1.3.2.2612271012",
+      "build_seq": 2612271012,
+      "sha256": "f3bcad86db00fb69e230b04eb746341f6df105f48638453c1297fa1888270e69",
       "rent_sync_url": "https://kodi.399688.xyz/ota/rent_sync_torus.py",
       "zip_url": "https://kodi.399688.xyz/plugin.video.torus-1.3.2_CloudMaster.zip",
-      "sig_ed25519": "89e2238dbb55377e65a98ec96bed2a8ca148c3c4b922ba72ff3a42ddefe76e36e505f506626811783f105747263ff76ea864a86690f6ef2184a0c37359a37f0c"
+      "sig_ed25519": "56ece30dc5f5578795a6c703c965b18a3d3aeee9870c55667c24e32d728ee628ab4dc7627863a395b80be3b383de9fcad09b7e182dd0b3f186f22ada249e3403"
     },
     "umbrella": {
       "addon_id": "plugin.video.umbrella",
-      "addon_version": "6.7.92.2612270849",
-      "build_seq": 2612270849,
-      "sha256": "60db728fd14c250a3bbab593024e6c438ed755c4447e1437369cf92ffa20bfef",
+      "addon_version": "6.7.92.2612271012",
+      "build_seq": 2612271012,
+      "sha256": "fd015a7fda193acdd8fb7a47c3f1954bcecd27d21661752db0049e44f3eeced0",
       "rent_sync_url": "https://kodi.399688.xyz/ota/rent_sync_umbrella.py",
       "zip_url": "https://kodi.399688.xyz/plugin.video.umbrella_CloudMaster.zip",
-      "sig_ed25519": "04de4de09e6c27d89b7f2967600e274a747d4ed721b442f6c1a2ace7367fcc7bf9dab88035c071b617cc58bf33892458202b4852ec5800a8a303e4ea8db3890b"
+      "sig_ed25519": "e708b4cd9e0f2ca17f760f000afde91c3286da61d306ef0ecdea0e08332a3abec65279175931dc00d57ffa8f90dc3717a5391af4f6ad881fa4cce5332bea7409"
     }
   }
 }
