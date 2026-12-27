@@ -4,12 +4,16 @@ Kodi Cloud Debrid Sync Engine & Built-in On-Demand Subtitle Selector (V8.2 - VIP
 Nhúng trực tiếp vào POV, Torus, Umbrella để mỗi addon tự có trình chọn phụ đề rời độc lập.
 """
 import base64
+from difflib import SequenceMatcher
+import hashlib
 import json
 import os
 import re
 import ssl
 import sys
+import threading
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 
@@ -36,7 +40,7 @@ OTA_ALLOWED_PREFIXES = (
     "https://kodi.399688.xyz/ota/",
 )
 OTA_ED25519_PUBKEY_HEX = '4e0947b8276dfa2cceb28b55b07de1cf3640b33e661b4cfce0e21645fbcc03d0'
-OTA_BUILD_SEQ = 2612270547
+OTA_BUILD_SEQ = 2612270849
 REPO_ADDON_XML_SHA256 = '20fc10968db718380184096db46783d275bbf94af8ac22e29ba076c3bac0ff3d'
 OTA_CHECK_INTERVAL_SEC = 6 * 3600
 AIO_SUB_WORKER = 'https://399688.xyz'
@@ -1887,6 +1891,8 @@ def _fetch_stremio_subtitles_list(imdb_id="", tmdb_id="", mtype="movie", season=
         seen_urls.add(u)
         s_copy = dict(s)
         s_copy["url"] = u
+        if s_imdb.startswith("tt") and not s_copy.get("source"):
+            s_copy["source"] = "aio_imdb"
         lang = str(s_copy.get("lang") or s_copy.get("language") or "vie").lower()
         if any(w in lang for w in ("vi", "vie", "viet", "vn")) or ("subdl.strem.top" in u) or ("subsource.strem.top" in u):
             s_copy["lang"] = "vie"
@@ -1895,84 +1901,257 @@ def _fetch_stremio_subtitles_list(imdb_id="", tmdb_id="", mtype="movie", season=
             s_copy["lang"] = "eng"
             en_subs.append(s_copy)
 
+    if not vi_subs and s_imdb.startswith("tt") and (not is_series or has_se):
+        try:
+            sdb_path = f"/{s_imdb}/season/{s_num}/episode/{e_num}" if (is_series and has_se) else f"/{s_imdb}"
+            sdb_url = f"https://api.thesubtitledb.org/v1/by-imdb{sdb_path}?lang=vi&format=srt&limit=30"
+            sdb_data = _http_get_json(sdb_url, timeout=5)
+            sdb_items = ((sdb_data or {}).get("subtitles") or {}).get("items") or []
+            if isinstance(sdb_items, list):
+                for it in sdb_items:
+                    if not isinstance(it, dict):
+                        continue
+                    try:
+                        cues_n = int(it.get("cues") or 0)
+                    except Exception:
+                        cues_n = 0
+                    dl_u = str(it.get("download_url") or "").strip()
+                    if not dl_u.startswith(("https://", "http://")) or dl_u in seen_urls or cues_n <= 1:
+                        continue
+                    seen_urls.add(dl_u)
+                    rel_n = str(it.get("release_name") or it.get("title") or "SubtitleDB_VI").strip()
+                    vi_subs.append({
+                        "id": rel_n,
+                        "title": rel_n,
+                        "release_name": rel_n,
+                        "url": dl_u,
+                        "lang": "vie",
+                        "provider": "SubtitleDB",
+                        "source": "subtitledb_fallback",
+                    })
+        except Exception:
+            pass
+
     return vi_subs + en_subs[:10]
 
 
+_RE_NON_ALNUM = re.compile(r"\W+")
+_RE_EXT_STRIP = re.compile(r"\.(?:mkv|mp4|avi|srt|zip|vtt|ass|ssa|sub)$")
+_RE_GROUP_TAG = re.compile(r"-([a-z0-9]{2,14})(?:\[[^\[\]]{0,32}\])?$")
+_RE_RES_TAG = re.compile(r"(2160p|4k|uhd|1080p|720p)")
+_RE_SOURCE_TAG = re.compile(r"(hdcam|camrip|hdts|telesync|\.cam\.|hd-cam|tsrip|remux|bluray|blu-ray|bdrip|brrip|bdremux|web-dl|webdl|webrip|web-rip|\.web\.| web |hdtv|pdtv)")
+_RE_EDITION_TAG = re.compile(r"(?:^|[\W_])(extended|imax|director['’]?s[\W_]+cut|directors?[\W_]+cut|unrated|theatrical|repack|proper)(?:$|[\W_])")
+_RE_SERVICE_TAG = re.compile(r"(?:^|[\W_])(amzn|nf|netflix|dsnp|atvp|hmax|pcok|hulu|ip|cr|hidive)(?:$|[\W_])")
+_RE_SE_TAG = re.compile(r"(?:^|[\W_])s(\d{1,2})[\W_]*e(\d{1,3})(?:$|[\W_])|(?:^|[\W_])(\d{1,2})x(\d{1,3})(?:$|[\W_])", re.I)
+_RE_SEASON_ONLY_TAG = re.compile(r"(?:^|[\W_])(?:season[\W_]*(\d{1,2})|s(\d{1,2}))(?:$|[\W_])", re.I)
+_RE_EP_ONLY_TAG = re.compile(r"(?:^|[\W_])(?:ep?|episode)[\W_]*(\d{1,3})(?:$|[\W_])", re.I)
+_RE_FORCED_TAG = re.compile(r"(?:^|[\W_])(forced|signs|songs|foreign[\W_]*only|non[\W_]*english|chi[\W_]*dich[\W_]*bang)(?:$|[\W_])", re.I)
+_RE_SDH_TAG = re.compile(r"(?:^|[\W_])(sdh|hi|cc|hearing[\W_]*impaired)(?:$|[\W_])", re.I)
+_RE_VI_NAME_TAG = re.compile(r"(?:^|[\W_])(viet(?:namese)?|tieng[\W_]*viet|vietsub|vie|vi|vn)(?:$|[\W_])", re.I)
+_RE_SEASON_PACK_TAG = re.compile(r"(?:^|[\W_])(?:complete|season[\W_]*\d{1,2}|full[\W_]*season)(?:$|[\W_])", re.I)
+
+_RES_NORM_MAP = {"2160p": "2160p", "4k": "2160p", "uhd": "2160p", "1080p": "1080p", "720p": "720p"}
+_SRC_NORM_MAP = {
+    "hdcam": "CAM", "camrip": "CAM", "hdts": "CAM", "telesync": "CAM", ".cam.": "CAM", "hd-cam": "CAM", "tsrip": "CAM",
+    "remux": "BluRay", "bluray": "BluRay", "blu-ray": "BluRay", "bdrip": "BluRay", "brrip": "BluRay", "bdremux": "BluRay",
+    "web-dl": "WEB", "webdl": "WEB", "webrip": "WEB", "web-rip": "WEB", ".web.": "WEB", " web ": "WEB",
+    "hdtv": "HDTV", "pdtv": "HDTV",
+}
+_CUT_EDITIONS = frozenset(("EXTENDED", "IMAX", "DIRECTORS", "UNRATED", "THEATRICAL"))
+_NON_GROUP_TOKENS = frozenset(("dl", "rip", "hd", "sub", "vi", "vie", "en", "eng", "x264", "x265", "h264", "h265", "hevc", "av1", "ddp", "aac", "ac3", "atmos"))
+_VI_LANG_CODES = frozenset(("vi", "vie", "viet", "vietnamese", "vi-vn", "vn"))
+_IMDB_VERIFIED_SOURCES = frozenset(("subdl_direct", "subsource_direct", "subtitledb_fallback", "aio_imdb"))
+_SUB_AUTO_LOCK = threading.Lock()
+_SUB_AUTO_GEN = 0
+_SUB_SCORE_VERSION = "v2"
+_SUB_AUTO_CONFIDENCE_WITH_FN = 52
+_SUB_AUTO_CONFIDENCE_NO_FN = 68
+
+
+def _next_sub_gen():
+    global _SUB_AUTO_GEN
+    with _SUB_AUTO_LOCK:
+        _SUB_AUTO_GEN += 1
+        return _SUB_AUTO_GEN
+
+
+def _strip_accents_lower(text):
+    raw = str(text or "").strip()[:260]
+    if not raw:
+        return ""
+    if raw.isascii():
+        return raw.lower()
+    norm = unicodedata.normalize("NFKD", raw)
+    stripped = "".join(ch for ch in norm if not unicodedata.combining(ch))
+    return stripped.replace("đ", "d").replace("Đ", "d").lower()
+
+
+def _parse_opt_int(val):
+    if val is None or val == "":
+        return None
+    try:
+        n = int(str(val).strip())
+        return n if n >= 0 else None
+    except Exception:
+        return None
+
+
 def _extract_release_features(name_str):
-    s = str(name_str or "").lower()
+    s = str(name_str or "")[:260].lower()
     features = {
         "res": "",
         "source": "",
         "service": "",
         "edition": set(),
+        "cut_edition": set(),
         "group": "",
+        "season": None,
+        "episode": None,
+        "is_forced": False,
+        "is_season_pack": False,
     }
-    if any(k in s for k in ("2160p", "4k", "uhd")):
-        features["res"] = "2160p"
-    elif "1080p" in s:
-        features["res"] = "1080p"
-    elif "720p" in s:
-        features["res"] = "720p"
+    if not s:
+        return features
 
-    if any(k in s for k in ("remux", "bluray", "blu-ray", "bdrip", "brrip", "bdremux")):
-        features["source"] = "BluRay"
-    elif any(k in s for k in ("web-dl", "webdl", "webrip", "web-rip", ".web.")):
-        features["source"] = "WEB"
-    elif any(k in s for k in ("hdtv", "pdtv")):
-        features["source"] = "HDTV"
-    elif any(k in s for k in ("hdcam", "camrip", "hdts", "telesync")):
-        features["source"] = "CAM"
+    s_norm = _strip_accents_lower(s).replace("_", " ")
+    features["is_forced"] = bool(_RE_FORCED_TAG.search(s_norm))
 
-    for srv in ("amzn", "nf", "netflix", "dsnp", "atvp", "hmax", "pcok", "hulu", "ip"):
-        if re.search(r"\b" + srv + r"\b", s):
-            features["service"] = "NF" if srv == "netflix" else srv.upper()
-            break
+    m_res = _RE_RES_TAG.search(s_norm)
+    if m_res:
+        features["res"] = _RES_NORM_MAP.get(m_res.group(1), "")
 
-    for ed in ("extended", "imax", "directors.cut", "director's cut", "unrated", "repack", "proper"):
-        if ed in s:
-            features["edition"].add(ed.split(".")[0].upper())
+    m_src = _RE_SOURCE_TAG.search(s_norm)
+    if m_src:
+        features["source"] = _SRC_NORM_MAP.get(m_src.group(1), "")
 
-    clean_no_ext = re.sub(r"\.(mkv|mp4|avi|srt|zip|vtt|ass)$", "", s.strip())
-    m_grp = re.search(r"-([a-z0-9]{2,12})(?:\[.*\])?$", clean_no_ext)
+    m_srv = _RE_SERVICE_TAG.search(s_norm)
+    if m_srv:
+        srv = m_srv.group(1)
+        features["service"] = "NF" if srv == "netflix" else srv.upper()
+
+    for m_ed in _RE_EDITION_TAG.finditer(s_norm):
+        raw_ed = m_ed.group(1)
+        if "director" in raw_ed:
+            tag = "DIRECTORS"
+        else:
+            tag = raw_ed.upper()
+        features["edition"].add(tag)
+        if tag in _CUT_EDITIONS:
+            features["cut_edition"].add(tag)
+
+    m_se = _RE_SE_TAG.search(s_norm)
+    if m_se:
+        if m_se.group(1) is not None and m_se.group(2) is not None:
+            features["season"] = int(m_se.group(1))
+            features["episode"] = int(m_se.group(2))
+        elif m_se.group(3) is not None and m_se.group(4) is not None:
+            features["season"] = int(m_se.group(3))
+            features["episode"] = int(m_se.group(4))
+    else:
+        m_s_only = _RE_SEASON_ONLY_TAG.search(s_norm)
+        if m_s_only:
+            s_val = m_s_only.group(1) if m_s_only.group(1) is not None else m_s_only.group(2)
+            if s_val is not None:
+                features["season"] = int(s_val)
+        m_ep = _RE_EP_ONLY_TAG.search(s_norm)
+        if m_ep:
+            features["episode"] = int(m_ep.group(1))
+        elif _RE_SEASON_PACK_TAG.search(s_norm):
+            features["is_season_pack"] = True
+
+    clean_no_ext = _RE_EXT_STRIP.sub("", s.strip())
+    m_grp = _RE_GROUP_TAG.search(clean_no_ext)
     if m_grp:
         grp = m_grp.group(1)
-        if grp not in ("dl", "rip", "hd", "sub", "vi", "vie", "x264", "x265", "h264", "h265", "hevc"):
+        if grp not in _NON_GROUP_TOKENS:
             features["group"] = grp.upper()
 
     return features
 
 
-def rank_and_annotate_subtitles(subs_list, filename="", title="", year=""):
-    if not subs_list:
-        return []
-    from difflib import SequenceMatcher
+def _safe_url_basename(raw_str):
+    txt = str(raw_str or "").strip()[:260]
+    if not txt:
+        return ""
+    try:
+        return urllib.parse.unquote(os.path.basename(urllib.parse.urlsplit(txt).path))
+    except Exception:
+        return txt
 
-    clean_fn_raw = urllib.parse.unquote(os.path.basename(urllib.parse.urlsplit(str(filename or "")).path))
+
+def rank_and_annotate_subtitles(subs_list, filename="", title="", year="", season=None, episode=None):
+    if not subs_list or not isinstance(subs_list, (list, tuple)):
+        return []
+
+    clean_fn_raw = _safe_url_basename(filename)
     if _is_meaningless_stream_name(clean_fn_raw):
-        clean_fn_raw = "" if _is_meaningless_stream_name(filename) else str(filename or "")
+        clean_fn_raw = "" if _is_meaningless_stream_name(filename) else str(filename or "")[:260]
 
     file_feat = _extract_release_features(clean_fn_raw)
-    norm_fn = re.sub(r"\W+", " ", clean_fn_raw.lower()).strip()
+    norm_fn = _RE_NON_ALNUM.sub(" ", clean_fn_raw.lower()).strip()
+    fn_tokens = frozenset(t for t in norm_fn.split() if len(t) > 1) if norm_fn else frozenset()
+    fn_matcher = SequenceMatcher(None, b=norm_fn) if norm_fn else None
+
+    target_s = _parse_opt_int(season)
+    if target_s is None:
+        target_s = file_feat.get("season")
+    target_e = _parse_opt_int(episode)
+    if target_e is None:
+        target_e = file_feat.get("episode")
+
+    norm_title = _RE_NON_ALNUM.sub(" ", _strip_accents_lower(title)).strip()
+    title_pat = re.compile(r"\b" + re.escape(norm_title) + r"\b") if norm_title else None
+    year_str = str(year or "").strip()
+    feat_cache = {}
 
     scored_items = []
     for idx, sub in enumerate(subs_list):
+        if not isinstance(sub, dict):
+            continue
         raw_label = str(
             sub.get("release_name")
             or sub.get("title")
             or sub.get("SubFileName")
             or sub.get("id")
             or f"Phụ đề #{idx + 1}"
-        ).strip()
-        if raw_label.startswith("http"):
-            raw_label = urllib.parse.unquote(os.path.basename(urllib.parse.urlsplit(raw_label).path))
+        ).strip()[:260]
+        if raw_label.lower().startswith(("http://", "https://")):
+            raw_label = _safe_url_basename(raw_label) or raw_label
 
-        is_vi = str(sub.get("lang") or "vie").lower() in ("vi", "vie", "vietnamese")
-        sub_feat = _extract_release_features(raw_label)
-        norm_sub = re.sub(r"\W+", " ", raw_label.lower()).strip()
+        lang_val = str(sub.get("lang") or "").strip().lower()
+        is_vi = lang_val in _VI_LANG_CODES
+        sub_feat = feat_cache.get(raw_label)
+        if sub_feat is None:
+            sub_feat = _extract_release_features(raw_label)
+            feat_cache[raw_label] = sub_feat
+        norm_sub = _RE_NON_ALNUM.sub(" ", _strip_accents_lower(raw_label)).strip()
 
         score = 0.0
         matched_tags = []
+        episode_mismatch = False
+        edition_mismatch = False
+        source_mismatch_hard = False
+        is_forced_sub = bool(sub_feat["is_forced"])
 
+        # 1. Hard Season/Episode Guard (phân biệt rõ Season 0 vs None + chặn khác mùa kể cả Season Pack!)
+        sub_s = sub_feat.get("season")
+        sub_e = sub_feat.get("episode")
+        if target_s is not None and sub_s is not None and sub_s != target_s:
+            episode_mismatch = True
+            score -= 120.0
+        elif target_e is not None and target_e > 0:
+            if sub_e is not None:
+                if sub_e != target_e:
+                    episode_mismatch = True
+                    score -= 120.0
+                else:
+                    score += 22.0
+                    matched_tags.append(f"S{target_s:02d}E{target_e:02d}" if target_s is not None else f"E{target_e:02d}")
+            elif sub_feat.get("is_season_pack"):
+                score += 4.0
+
+        # 2. Chấm điểm khớp bản phát thực tế
+        has_title_match = bool(title_pat and norm_sub and title_pat.search(norm_sub))
         if clean_fn_raw:
             if file_feat["group"] and sub_feat["group"] and file_feat["group"] == sub_feat["group"]:
                 score += 38.0
@@ -1982,10 +2161,17 @@ def rank_and_annotate_subtitles(subs_list, filename="", title="", year=""):
                 if file_feat["source"] == sub_feat["source"]:
                     score += 28.0
                     matched_tags.append(sub_feat["source"])
+                elif file_feat["source"] == "CAM" or sub_feat["source"] == "CAM":
+                    source_mismatch_hard = True
+                    score -= 60.0
                 else:
-                    score -= 12.0
+                    score -= 22.0
             elif sub_feat["source"]:
-                matched_tags.append(sub_feat["source"])
+                if sub_feat["source"] == "CAM":
+                    source_mismatch_hard = True
+                    score -= 60.0
+                else:
+                    matched_tags.append(sub_feat["source"])
 
             if file_feat["service"] and sub_feat["service"] and file_feat["service"] == sub_feat["service"]:
                 score += 14.0
@@ -1997,23 +2183,46 @@ def rank_and_annotate_subtitles(subs_list, filename="", title="", year=""):
             elif sub_feat["res"]:
                 matched_tags.append(sub_feat["res"])
 
-            if file_feat["edition"] or sub_feat["edition"]:
-                if file_feat["edition"] == sub_feat["edition"]:
-                    score += 15.0
-                    matched_tags.extend(list(sub_feat["edition"]))
+            # Hard Cut Edition Guard (Extended / Director's Cut / IMAX / Unrated lệch thời lượng hàng phút!)
+            if file_feat["cut_edition"] or sub_feat["cut_edition"]:
+                if file_feat["cut_edition"] == sub_feat["cut_edition"]:
+                    score += 25.0
+                    matched_tags.extend(sorted(sub_feat["cut_edition"]))
                 else:
-                    score -= 20.0
+                    edition_mismatch = True
+                    score -= 55.0
+            elif file_feat["edition"] and sub_feat["edition"] and file_feat["edition"] == sub_feat["edition"]:
+                score += 8.0
 
-            seq_ratio = SequenceMatcher(None, norm_fn, norm_sub).ratio() if (norm_fn and norm_sub) else 0.0
-            score += seq_ratio * 25.0
+            # Tránh tạo union set & không cộng quick_ratio upper-bound làm similarity thật
+            if not episode_mismatch and not source_mismatch_hard and fn_matcher is not None and norm_sub:
+                sub_tokens = frozenset(t for t in norm_sub.split() if len(t) > 1)
+                if fn_tokens and sub_tokens:
+                    common = len(fn_tokens & sub_tokens)
+                    union_sz = len(fn_tokens) + len(sub_tokens) - common
+                    jaccard = common / float(union_sz) if union_sz else 0.0
+                else:
+                    jaccard = 0.0
+                if jaccard >= 0.15:
+                    fn_matcher.set_seq1(norm_sub)
+                    if fn_matcher.quick_ratio() >= 0.35:
+                        seq_ratio = fn_matcher.ratio()
+                        score += (seq_ratio * 0.65 + jaccard * 0.35) * 25.0
+                    else:
+                        score += jaccard * 20.0
+                else:
+                    score += jaccard * 20.0
         else:
-            # Khi URL stream là UUID của TorBox (không có tên file trong URL), chấm điểm theo chất lượng bản Release chuẩn (WEB-DL/BluRay + 1080p/2160p + khớp tên phim/năm)
-            base_score = 65.0
-            if title and str(title).lower() in norm_sub:
-                base_score += 12.0
-            if year and str(year) in norm_sub:
+            # Khi URL không chứa tên file gốc, chấm theo tên phim (khớp trọn cụm từ) + năm + nguồn chuẩn
+            base_score = 48.0
+            if has_title_match:
+                base_score += 20.0
+            if year_str and re.search(r"\b" + re.escape(year_str) + r"\b", norm_sub):
                 base_score += 6.0
-            if sub_feat["source"]:
+            if sub_feat["source"] == "CAM":
+                source_mismatch_hard = True
+                base_score -= 55.0
+            elif sub_feat["source"]:
                 base_score += 6.0
                 matched_tags.append(sub_feat["source"])
             if sub_feat["res"]:
@@ -2022,24 +2231,58 @@ def rank_and_annotate_subtitles(subs_list, filename="", title="", year=""):
             if sub_feat["group"]:
                 base_score += 3.0
                 matched_tags.append(sub_feat["group"])
-            score = base_score
+            if sub_feat["cut_edition"]:
+                base_score -= 10.0
+            score += base_score
 
+        if is_forced_sub:
+            score -= 35.0
         if sub.get("source") in ("subdl_direct", "subsource_direct"):
             score += 4.0
 
-        pct = max(15, min(99, int(round(score))))
+        pct = max(0, min(99, int(round(score))))
+        conf_threshold = _SUB_AUTO_CONFIDENCE_WITH_FN if clean_fn_raw else _SUB_AUTO_CONFIDENCE_NO_FN
+        identity_ok = bool(clean_fn_raw or has_title_match or (sub.get("source") in _IMDB_VERIFIED_SOURCES and (not norm_title or has_title_match)))
+        auto_eligible = bool(
+            is_vi
+            and identity_ok
+            and not episode_mismatch
+            and not edition_mismatch
+            and not source_mismatch_hard
+            and not is_forced_sub
+            and pct >= conf_threshold
+        )
+
+        # Ưu tiên xếp hạng: Việt auto_eligible (Full) > Việt khác > Forced > English; sai tập/bản cắt xuống đáy
         lang_priority = 1000.0 if is_vi else 0.0
+        if auto_eligible:
+            lang_priority += 200.0
+        elif is_forced_sub:
+            lang_priority -= 120.0
+        if episode_mismatch:
+            lang_priority -= 600.0
+        elif edition_mismatch or source_mismatch_hard:
+            lang_priority -= 250.0
 
         # Sử dụng ký hiệu ★ chuẩn font Kodi (không dùng emoji gây lỗi ô vuông ▯)
         if is_vi:
-            if pct >= 75:
+            if episode_mismatch:
+                rating_5 = "1"
+                prefix = "[COLOR red][Sai tập/Mùa][/COLOR]"
+            elif edition_mismatch:
+                rating_5 = "2"
+                prefix = "[COLOR orange][Khác bản cắt][/COLOR]"
+            elif is_forced_sub:
+                rating_5 = "2"
+                prefix = f"[COLOR orange][Forced • {pct}%][/COLOR]"
+            elif auto_eligible and pct >= 75:
                 rating_5 = "5"
                 prefix = f"[COLOR springgreen][★ Khớp {pct}%][/COLOR]"
-            elif pct >= 45:
+            elif auto_eligible:
                 rating_5 = "4"
                 prefix = f"[COLOR yellow][★ Khớp {pct}%][/COLOR]"
             else:
-                rating_5 = "4"
+                rating_5 = "3"
                 prefix = f"[COLOR deepskyblue][Tiếng Việt • {pct}%][/COLOR]"
         else:
             rating_5 = "3"
@@ -2051,15 +2294,20 @@ def rank_and_annotate_subtitles(subs_list, filename="", title="", year=""):
 
         item_copy = dict(sub)
         item_copy["match_score"] = lang_priority + score
+        item_copy["confidence_pct"] = pct
+        item_copy["auto_eligible"] = auto_eligible
+        item_copy["is_forced"] = is_forced_sub
+        item_copy["episode_mismatch"] = episode_mismatch
+        item_copy["edition_mismatch"] = edition_mismatch
         item_copy["rating_5"] = rating_5
         item_copy["display_label"] = display_label
         item_copy["kodi_lang_name"] = "Vietnamese" if is_vi else "English"
         item_copy["kodi_lang_flag"] = "vi" if is_vi else "en"
-        item_copy["sync_flag"] = bool(pct >= 65)
-        scored_items.append((lang_priority + score, -idx, item_copy))
+        item_copy["sync_flag"] = bool(auto_eligible and pct >= 65)
+        scored_items.append((1 if auto_eligible else 0, lang_priority + score, -idx, item_copy))
 
     scored_items.sort(reverse=True)
-    return [x[2] for x in scored_items]
+    return [x[3] for x in scored_items]
 
 
 def _get_player_rpc_metadata():
@@ -2280,7 +2528,7 @@ def handle_kodi_subtitle_module(argv=None):
         xbmcplugin.endOfDirectory(handle)
         return True
 
-    ranked_subs = rank_and_annotate_subtitles(raw_subs, filename=filename, title=title, year=year)
+    ranked_subs = rank_and_annotate_subtitles(raw_subs, filename=filename, title=title, year=year, season=season, episode=episode)
 
     for idx, sub in enumerate(ranked_subs):
         sub_url = sub.get("url") or ""
@@ -2313,8 +2561,245 @@ def handle_kodi_subtitle_module(argv=None):
     return True
 
 
-def auto_load_stremio_subtitles(player=None, imdb_id="", tmdb_id="", mtype="movie", season=None, episode=None, filename="", poster="", title="", year=""):
-    save_playing_context(imdb_id=imdb_id, tmdb_id=tmdb_id, mtype=mtype, season=season, episode=episode, filename=filename, title=title, year=year)
+def _classify_embedded_vi_streams(tracks, metadata_complete=True):
+    """
+    Phân loại toàn bộ danh sách phụ đề nhúng (từ JSON-RPC Player.GetProperties).
+    CHỈ chấp nhận `index` nguyên không âm hợp lệ từ JSON-RPC (tuyệt đối không thay bằng vị trí mảng!).
+    Nếu `metadata_complete=False` (fallback không có cờ isforced/name), không kết luận là Full.
+    """
+    full_primary = None
+    full_sdh = None
+    forced_idx = None
+    for tr in tracks or []:
+        if not isinstance(tr, dict):
+            continue
+        raw_idx = tr.get("index")
+        if raw_idx is None or isinstance(raw_idx, bool):
+            continue
+        try:
+            idx = int(raw_idx)
+        except Exception:
+            continue
+        if idx < 0:
+            continue
+        lang = str(tr.get("language") or "").strip().lower()
+        name_norm = _strip_accents_lower(tr.get("name") or "").replace("_", " ")
+        is_vi_lang = lang in _VI_LANG_CODES
+        is_vi_name = bool(name_norm and _RE_VI_NAME_TAG.search(name_norm))
+        if not is_vi_lang and not is_vi_name:
+            continue
+        if not metadata_complete:
+            # Fallback không có cờ isforced/name → chỉ giữ làm dự phòng, không chặn tìm phụ đề Việt Full ngoài
+            if forced_idx is None:
+                forced_idx = idx
+            continue
+        is_forced = bool(tr.get("isforced")) or bool(name_norm and _RE_FORCED_TAG.search(name_norm))
+        is_sdh = bool(tr.get("isimpaired")) or bool(name_norm and _RE_SDH_TAG.search(name_norm))
+        if is_forced:
+            if forced_idx is None:
+                forced_idx = idx
+        elif is_sdh:
+            if full_sdh is None:
+                full_sdh = idx
+        else:
+            if full_primary is None:
+                full_primary = idx
+    return (full_primary if full_primary is not None else full_sdh), forced_idx
+
+
+def _rpc_get_active_video_playerid(xbmc):
+    try:
+        raw = xbmc.executeJSONRPC(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "Player.GetActivePlayers"}))
+        res = json.loads(raw).get("result") or []
+        for p in res:
+            if p.get("type") == "video" and p.get("playerid") is not None:
+                return int(p["playerid"])
+    except Exception:
+        pass
+    return 1
+
+
+def _rpc_get_subtitle_state(xbmc, player=None):
+    pid = _rpc_get_active_video_playerid(xbmc)
+    tracks = []
+    cur_idx = None
+    enabled = False
+    rpc_ok = False
+    metadata_complete = False
+    try:
+        req = json.dumps({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "Player.GetProperties",
+            "params": {"playerid": pid, "properties": ["subtitles", "currentsubtitle", "subtitleenabled"]},
+        })
+        parsed = json.loads(xbmc.executeJSONRPC(req)) or {}
+        if isinstance(parsed, dict) and "result" in parsed and "error" not in parsed:
+            rpc_ok = True
+            metadata_complete = True
+            res = parsed.get("result") or {}
+            if isinstance(res.get("subtitles"), list):
+                tracks = res["subtitles"]
+            cur = res.get("currentsubtitle")
+            if isinstance(cur, dict) and cur.get("index") is not None and not isinstance(cur.get("index"), bool):
+                try:
+                    cur_idx = int(cur["index"])
+                except Exception:
+                    cur_idx = None
+            enabled = bool(res.get("subtitleenabled"))
+    except Exception:
+        pass
+    if not rpc_ok and player is not None:
+        try:
+            avail = player.getAvailableSubtitleStreams() or []
+            tracks = [{"index": i, "language": str(lang or ""), "name": ""} for i, lang in enumerate(avail)]
+        except Exception:
+            pass
+    return {
+        "playerid": pid,
+        "tracks": tracks,
+        "current_index": cur_idx,
+        "enabled": enabled,
+        "rpc_ok": rpc_ok,
+        "metadata_complete": metadata_complete,
+    }
+
+
+def _activate_embedded_subtitle(xbmc, player, playerid, stream_index, guard_fn=None):
+    if guard_fn and not guard_fn():
+        return False
+    applied = False
+    try:
+        req = json.dumps({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "Player.SetSubtitle",
+            "params": {"playerid": int(playerid), "subtitle": int(stream_index), "enable": True},
+        })
+        res = json.loads(xbmc.executeJSONRPC(req))
+        if isinstance(res, dict) and "error" not in res:
+            applied = True
+    except Exception:
+        pass
+    if not applied and player is not None:
+        if guard_fn and not guard_fn():
+            return False
+        try:
+            player.setSubtitleStream(int(stream_index))
+            player.showSubtitles(True)
+            applied = True
+        except Exception:
+            pass
+    return applied
+
+
+def _inspect_embedded_subtitles(xbmc, player, my_gen, playing_file, wait_max_sec=2.8):
+    """
+    Đợi ngắn bất đồng bộ cho demuxer MKV/MP4 nạp đủ & ổn định danh sách track phụ đề
+    (không dừng sớm ở track #0 tiếng Anh nếu track Việt #14 mới xuất hiện sau 350ms!).
+    """
+    deadline = time.monotonic() + float(wait_max_sec)
+    state = _rpc_get_subtitle_state(xbmc, player)
+    prev_count = -1
+    stable_ticks = 0
+    while time.monotonic() < deadline:
+        if _SUB_AUTO_GEN != my_gen:
+            return None
+        try:
+            if player is not None and not player.isPlayingVideo():
+                return None
+            if playing_file and player is not None:
+                cur_f = player.getPlayingFile() or ""
+                if not cur_f or cur_f != playing_file:
+                    return None
+        except Exception:
+            return None
+        full_try, _ = _classify_embedded_vi_streams(state["tracks"], metadata_complete=state["metadata_complete"])
+        if full_try is not None:
+            break
+        cur_count = len(state["tracks"])
+        if cur_count > 0 and cur_count == prev_count:
+            stable_ticks += 1
+            if stable_ticks >= 1:
+                break
+        else:
+            stable_ticks = 0
+            prev_count = cur_count
+        xbmc.sleep(350)
+        state = _rpc_get_subtitle_state(xbmc, player)
+
+    full_idx, forced_idx = _classify_embedded_vi_streams(state["tracks"], metadata_complete=state["metadata_complete"])
+    state["full_vi_index"] = full_idx
+    state["forced_vi_index"] = forced_idx
+    return state
+
+
+def _is_playback_session_valid(xbmc, player, my_gen, playing_file, init_cur_idx, init_enabled):
+    """Fail-closed: chỉ cho phép gắn phụ đề khi đúng generation, đúng file đang phát và khách không tự đổi/tắt phụ đề."""
+    if _SUB_AUTO_GEN != my_gen:
+        return False
+    if not playing_file or player is None:
+        return False
+    try:
+        if not player.isPlayingVideo():
+            return False
+        now_file = player.getPlayingFile() or ""
+        if not now_file or now_file != playing_file:
+            return False
+        cur_state = _rpc_get_subtitle_state(xbmc, player)
+        if not cur_state["rpc_ok"]:
+            return False
+        # Bắt trọn mọi thao tác tay của khách: tắt sub (True->False), bật sub (False->True), hoặc đổi sang track khác!
+        if bool(cur_state["enabled"]) != bool(init_enabled):
+            return False
+        if cur_state["current_index"] != init_cur_idx:
+            return False
+    except Exception:
+        return False
+    return True
+
+
+def _prune_sub_cache_dir(sub_dir, max_files=40):
+    try:
+        files = [
+            os.path.join(sub_dir, fn)
+            for fn in os.listdir(sub_dir)
+            if fn.startswith("SubVIP_") and fn.endswith(".srt")
+        ]
+        if len(files) <= max_files:
+            return
+        files.sort(key=lambda p: os.path.getmtime(p))
+        for old_p in files[: len(files) - max_files]:
+            try:
+                os.remove(old_p)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def auto_load_stremio_subtitles(
+    player=None,
+    imdb_id="",
+    tmdb_id="",
+    mtype="movie",
+    season=None,
+    episode=None,
+    filename="",
+    poster="",
+    title="",
+    year="",
+    session_gen=None,
+    expected_file="",
+):
+    if session_gen is None:
+        my_gen = _next_sub_gen()
+        save_playing_context(imdb_id=imdb_id, tmdb_id=tmdb_id, mtype=mtype, season=season, episode=episode, filename=filename, title=title, year=year)
+    else:
+        my_gen = int(session_gen)
+        if _SUB_AUTO_GEN != my_gen:
+            return True
+
     if not AUTO_DOWNLOAD_SUB_ON_PLAY:
         return True
 
@@ -2323,42 +2808,175 @@ def auto_load_stremio_subtitles(player=None, imdb_id="", tmdb_id="", mtype="movi
     except Exception:
         return False
 
-    subs = _fetch_stremio_subtitles_list(imdb_id=imdb_id, tmdb_id=tmdb_id, mtype=mtype, season=season, episode=episode, title=title, year=year)
-    if not subs:
-        return False
+    if player is None:
+        player = xbmc.Player()
 
-    ranked = rank_and_annotate_subtitles(subs, filename=filename, title=title, year=year)
-    sub_dir = os.path.join(profile, "subtitles_vip")
-    os.makedirs(sub_dir, exist_ok=True)
-    vid_key = f"{imdb_id or tmdb_id or 'sub'}_{season or 0}_{episode or 0}"
-    clean_tag = "".join(c for c in vid_key if c.isalnum() or c == "_")
-
-    for sub_item in ranked[:5]:
-        sub_url = str(sub_item.get("url") or "").strip()
-        if not sub_url:
-            continue
+    playing_file = str(expected_file or "").strip()
+    if not playing_file:
         try:
-            raw_bytes = _http_get_bytes(sub_url, extra_headers=sub_item.get("headers"), timeout=8)
-            srt_bytes = _extract_srt_from_bytes(raw_bytes, season=season, episode=episode)
-            if srt_bytes and len(srt_bytes) > 100:
-                local_path = os.path.join(sub_dir, f"SubVIP_{clean_tag}_1.vi.srt")
-                with open(local_path, "wb") as f:
-                    f.write(srt_bytes)
-                if player is None:
-                    player = xbmc.Player()
-                player.setSubtitles(local_path)
-                player.showSubtitles(True)
-                return True
+            playing_file = player.getPlayingFile() or ""
         except Exception:
-            continue
-    return False
+            playing_file = ""
+    if not playing_file:
+        return True
+
+    # Giữ nguyên tên bản phát thực tế (tránh bị mất bởi link UUID TorBox!)
+    win = xbmcgui.Window(10000)
+    eff_fn = str(filename or "").strip()
+    if _is_meaningless_stream_name(eff_fn):
+        eff_fn = (win.getProperty("tuankaka.filename") or "").strip()
+    if _is_meaningless_stream_name(eff_fn) and playing_file:
+        cand_url_fn = _safe_url_basename(playing_file).strip()
+        if not _is_meaningless_stream_name(cand_url_fn):
+            eff_fn = cand_url_fn
+    if _is_meaningless_stream_name(eff_fn):
+        eff_fn = ""
+
+    # BƯỚC 1: Quét TOÀN BỘ track phụ đề nhúng trong file phim trước (kể cả track #14 hoặc nhãn und tên "Tiếng Việt")
+    emb = _inspect_embedded_subtitles(xbmc, player, my_gen, playing_file, wait_max_sec=2.8)
+    if emb is None:
+        return True
+    init_cur_idx = emb.get("current_index")
+    init_enabled = bool(emb.get("enabled"))
+    full_vi_idx = emb.get("full_vi_index")
+    forced_vi_idx = emb.get("forced_vi_index")
+    guard_ok = lambda: _is_playback_session_valid(xbmc, player, my_gen, playing_file, init_cur_idx, init_enabled)
+
+    if full_vi_idx is not None:
+        if _activate_embedded_subtitle(xbmc, player, emb.get("playerid", 1), full_vi_idx, guard_fn=guard_ok):
+            try:
+                xbmcgui.Dialog().notification("Phụ đề Tiếng Việt", "Đã bật phụ đề Việt có sẵn trong phim", poster or xbmcgui.NOTIFICATION_INFO, 2500)
+            except Exception:
+                pass
+        return True
+
+    # BƯỚC 2: Chỉ dùng cache bền vững khi có tên bản phát thực tế đáng tin cậy (tránh UUID khác bản dùng nhầm cache!)
+    sub_dir = os.path.join(profile, "subtitles_vip")
+    cached_path = ""
+    if eff_fn:
+        try:
+            os.makedirs(sub_dir, exist_ok=True)
+            id_ns = f"{mtype}_{imdb_id or ''}_{tmdb_id or ''}_{season if season is not None else ''}_{episode if episode is not None else ''}"
+            clean_tag = "".join(c for c in id_ns if c.isalnum() or c == "_")[:64]
+            rel_hash = hashlib.md5(f"{_SUB_SCORE_VERSION}|{eff_fn.lower()}".encode("utf-8", errors="ignore")).hexdigest()[:12]
+            cached_path = os.path.join(sub_dir, f"SubVIP_{clean_tag}_{rel_hash}.vi.srt")
+            if os.path.exists(cached_path) and os.path.getsize(cached_path) > 100:
+                if guard_ok():
+                    player.setSubtitles(cached_path)
+                    player.showSubtitles(True)
+                    try:
+                        xbmcgui.Dialog().notification("Phụ đề VIP", "Đã nạp lại phụ đề Việt khớp bản phát (Cache)", poster or xbmcgui.NOTIFICATION_INFO, 2200)
+                    except Exception:
+                        pass
+                return True
+        except OSError:
+            cached_path = ""
+
+    # BƯỚC 3: Tải & chấm điểm khớp sát từ Kho Phụ Đề AIO VIP (bao lỗi từng bước để luôn giữ fallback Forced!)
+    ranked = []
+    eligible_vi = []
+    download_failed = False
+    try:
+        subs = _fetch_stremio_subtitles_list(
+            imdb_id=imdb_id,
+            tmdb_id=tmdb_id,
+            mtype=mtype,
+            season=season,
+            episode=episode,
+            title=title,
+            year=year,
+        )
+        if not guard_ok():
+            return True
+
+        # Quét nhanh track nhúng thêm 1 lần nữa đề phòng demuxer nạp muộn trước khi tải file ngoài
+        late_emb = _rpc_get_subtitle_state(xbmc, player)
+        late_full, late_forced = _classify_embedded_vi_streams(late_emb["tracks"], metadata_complete=late_emb["metadata_complete"])
+        if late_full is not None:
+            if _activate_embedded_subtitle(xbmc, player, late_emb.get("playerid", 1), late_full, guard_fn=guard_ok):
+                try:
+                    xbmcgui.Dialog().notification("Phụ đề Tiếng Việt", "Đã bật phụ đề Việt có sẵn trong phim", poster or xbmcgui.NOTIFICATION_INFO, 2500)
+                except Exception:
+                    pass
+            return True
+        if forced_vi_idx is None and late_forced is not None:
+            forced_vi_idx = late_forced
+
+        ranked = rank_and_annotate_subtitles(subs, filename=eff_fn, title=title, year=year, season=season, episode=episode) if subs else []
+        eligible_vi = [s for s in ranked if s.get("auto_eligible")]
+
+        os.makedirs(sub_dir, exist_ok=True)
+        for sub_item in eligible_vi[:3]:
+            if not guard_ok():
+                return True
+            sub_url = str(sub_item.get("url") or "").strip()
+            if not sub_url.startswith(("https://", "http://")):
+                continue
+            try:
+                raw_bytes = _http_get_bytes(sub_url, extra_headers=sub_item.get("headers"), timeout=8)
+                srt_bytes = _extract_srt_from_bytes(raw_bytes, season=season, episode=episode)
+                if srt_bytes and len(srt_bytes) > 100:
+                    target_path = cached_path or os.path.join(sub_dir, f"SubVIP_ephem_{my_gen}.vi.srt")
+                    tmp_path = f"{target_path}.tmp.{my_gen}"
+                    with open(tmp_path, "wb") as f:
+                        f.write(srt_bytes)
+                    os.replace(tmp_path, target_path)
+                    _prune_sub_cache_dir(sub_dir, max_files=40)
+                    # Kiểm tra lại phiên NGAY SAU I/O và NGAY TRƯỚC setSubtitles (chặn triệt để TOCTOU!)
+                    if not guard_ok():
+                        return True
+                    player.setSubtitles(target_path)
+                    player.showSubtitles(True)
+                    pct = int(sub_item.get("confidence_pct") or 0)
+                    prov = str(sub_item.get("provider") or "VIP")
+                    try:
+                        xbmcgui.Dialog().notification("Phụ đề VIP", f"Đã nạp Việt khớp {pct}% ({prov})", poster or xbmcgui.NOTIFICATION_INFO, 2800)
+                    except Exception:
+                        pass
+                    return True
+                download_failed = True
+            except Exception:
+                download_failed = True
+                continue
+    except Exception:
+        download_failed = bool(eligible_vi)
+
+    # BƯỚC 4: Không nạp được bản Việt Full đạt ngưỡng → fallback Forced nhúng (nếu có) + phân biệt lỗi tải vs điểm thấp
+    if guard_ok():
+        if forced_vi_idx is not None:
+            _activate_embedded_subtitle(xbmc, player, emb.get("playerid", 1), forced_vi_idx, guard_fn=guard_ok)
+        if download_failed and eligible_vi:
+            try:
+                xbmcgui.Dialog().notification("Phụ đề VIP", "Lỗi tải phụ đề mạng — mở Phụ đề VIP để chọn lại", poster or xbmcgui.NOTIFICATION_INFO, 3500)
+            except Exception:
+                pass
+        elif any(str(s.get("lang") or "").lower() in _VI_LANG_CODES for s in ranked):
+            try:
+                xbmcgui.Dialog().notification(
+                    "Phụ đề VIP",
+                    "Chưa có bản Việt khớp sát bản phim — mở Phụ đề VIP để chọn tay",
+                    poster or xbmcgui.NOTIFICATION_INFO,
+                    3500,
+                )
+            except Exception:
+                pass
+    return True
 
 
 def auto_load_stremio_subtitles_async(imdb_id="", tmdb_id="", mtype="movie", season=None, episode=None, filename="", player=None, poster="", title="", year=""):
+    my_gen = _next_sub_gen()
     save_playing_context(imdb_id=imdb_id, tmdb_id=tmdb_id, mtype=mtype, season=season, episode=episode, filename=filename, title=title, year=year)
     if not AUTO_DOWNLOAD_SUB_ON_PLAY:
         return None
-    import threading
+    expected_file = ""
+    try:
+        if player is not None:
+            expected_file = player.getPlayingFile() or ""
+        else:
+            xbmc, _, _, _, _, _, _ = _get_kodi_objs()
+            expected_file = xbmc.Player().getPlayingFile() or ""
+    except Exception:
+        expected_file = ""
     t = threading.Thread(
         target=auto_load_stremio_subtitles,
         kwargs={
@@ -2372,6 +2990,8 @@ def auto_load_stremio_subtitles_async(imdb_id="", tmdb_id="", mtype="movie", sea
             "poster": poster,
             "title": title,
             "year": year,
+            "session_gen": my_gen,
+            "expected_file": expected_file,
         },
     )
     t.daemon = True
