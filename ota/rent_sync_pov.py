@@ -14,7 +14,7 @@ import urllib.parse
 import urllib.request
 
 ADDON_TYPE = 'pov'
-AUTO_DOWNLOAD_SUB_ON_PLAY = False
+AUTO_DOWNLOAD_SUB_ON_PLAY = True
 
 ADDON_ID_MAP = {
     "pov": "plugin.video.pov",
@@ -28,20 +28,193 @@ SYNC_CACHE_TTL = 45
 DEFAULT_PRIMARY_SERVER = "https://399688.xyz"
 FALLBACK_SERVERS = [
     "https://399688.xyz",
-    "https://debrid-vip.trongtuanatt.workers.dev",
-    "https://phim4k-vip.trongtuanatt.workers.dev",
 ]
 OTA_MANIFEST_URLS = [
     "https://kodi.399688.xyz/ota/manifest.json",
-    "https://raw.githubusercontent.com/trongtuanatt/Kodi-master/main/ota/manifest.json",
 ]
 OTA_ALLOWED_PREFIXES = (
     "https://kodi.399688.xyz/ota/",
-    "https://raw.githubusercontent.com/trongtuanatt/Kodi-master/main/ota/",
 )
+OTA_ED25519_PUBKEY_HEX = '4e0947b8276dfa2cceb28b55b07de1cf3640b33e661b4cfce0e21645fbcc03d0'
+OTA_BUILD_SEQ = 2612270507
+REPO_ADDON_XML_SHA256 = '20fc10968db718380184096db46783d275bbf94af8ac22e29ba076c3bac0ff3d'
 OTA_CHECK_INTERVAL_SEC = 6 * 3600
-AIO_SUB_WORKER = 'https://aioaddon.trongtuanatt.workers.dev'
+AIO_SUB_WORKER = 'https://399688.xyz'
 BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+
+
+def _ed25519_verify(pk_hex, msg_bytes, sig_hex):
+    """RFC 8032 Ed25519 pure-Python verifier (~4ms trên Android TV, 0 thư viện ngoài)."""
+    try:
+        import hashlib
+        pk = bytes.fromhex(str(pk_hex or "").strip())
+        sig = bytes.fromhex(str(sig_hex or "").strip())
+        if len(pk) != 32 or len(sig) != 64:
+            return False
+        P = 2**255 - 19
+        L = 2**252 + 27742317777372353535851937790883648493
+        D = (-121665 * pow(121666, P - 2, P)) % P
+        I = pow(2, (P - 1) // 4, P)
+        def _xrec(y):
+            xx = (y * y - 1) * pow(D * y * y + 1, P - 2, P)
+            x = pow(xx, (P + 3) // 8, P)
+            if (x * x - xx) % P != 0:
+                x = (x * I) % P
+            if x % 2 != 0:
+                x = P - x
+            return x
+        def _add(P1, P2):
+            x1, y1, z1, t1 = P1
+            x2, y2, z2, t2 = P2
+            A = ((y1 - x1) * (y2 - x2)) % P
+            B = ((y1 + x1) * (y2 + x2)) % P
+            C = (2 * D * t1 * t2) % P
+            Dv = (2 * z1 * z2) % P
+            E = (B - A) % P
+            F = (Dv - C) % P
+            G = (Dv + C) % P
+            H = (B + A) % P
+            return ((E * F) % P, (G * H) % P, (F * G) % P, (E * H) % P)
+        def _mul(P1, e):
+            Q = (0, 1, 1, 0)
+            R = P1
+            while e > 0:
+                if e & 1:
+                    Q = _add(Q, R)
+                R = _add(R, R)
+                e >>= 1
+            return Q
+        def _enc(P1):
+            x, y, z, _ = P1
+            zi = pow(z, P - 2, P)
+            x = (x * zi) % P
+            y = (y * zi) % P
+            return int.to_bytes(y | ((x & 1) << 255), 32, "little")
+        def _dec(b):
+            y = int.from_bytes(b, "little")
+            sign = (y >> 255) & 1
+            y &= (1 << 255) - 1
+            if y >= P:
+                raise ValueError("y")
+            xx = ((y * y - 1) * pow(D * y * y + 1, P - 2, P)) % P
+            x = pow(xx, (P + 3) // 8, P)
+            if (x * x - xx) % P != 0:
+                x = (x * I) % P
+            if (x * x - xx) % P != 0 or (x == 0 and sign):
+                raise ValueError("pt")
+            if (x & 1) != sign:
+                x = P - x
+            return (x, y, 1, (x * y) % P)
+        By = (4 * pow(5, P - 2, P)) % P
+        Bx = _xrec(By)
+        B = (Bx % P, By % P, 1, (Bx * By) % P)
+        R_bytes, S_bytes = sig[:32], sig[32:]
+        S = int.from_bytes(S_bytes, "little")
+        if S >= L:
+            return False
+        A = _dec(pk)
+        R = _dec(R_bytes)
+        k = int.from_bytes(hashlib.sha512(R_bytes + pk + msg_bytes).digest(), "little") % L
+        return _enc(_mul(B, S)) == _enc(_add(R, _mul(A, k)))
+    except Exception:
+        return False
+
+
+def _ensure_kodi_repo_installed(base_dir):
+    """Tự động tích hợp repository.debridvip từ gói bundle trong POV ZIP (khách chỉ cài 1 file!).
+    - Ghi nguyên tử + kiểm tra SHA-256 + chống ghi đè repo hiện có / repo khách đã chủ động tắt.
+    - Polling JSON-RPC Addons.GetAddonDetails trước khi bật & UpdateAddonRepos (an toàn Kodi 19-22).
+    """
+    if not REPO_ADDON_XML_SHA256 or not base_dir:
+        return
+
+    def _worker():
+        try:
+            import hashlib
+            import xbmc
+            import xbmcvfs
+
+            bundle_xml = os.path.join(base_dir, "resources", "repo_bundle", "addon.xml")
+            if not os.path.isfile(bundle_xml):
+                return
+            repo_root = os.path.abspath(xbmcvfs.translatePath("special://home/addons/repository.debridvip"))
+            addons_parent = os.path.abspath(xbmcvfs.translatePath("special://home/addons"))
+            if not repo_root.startswith(addons_parent + os.sep):
+                return
+            target_xml = os.path.join(repo_root, "addon.xml")
+            # Không ghi đè nếu đã cài sẵn (tôn trọng lựa chọn tắt repo của khách nếu có)
+            if os.path.isfile(target_xml):
+                return
+
+            with open(bundle_xml, "rb") as f:
+                raw_bytes = f.read()
+            if hashlib.sha256(raw_bytes).hexdigest().lower() != str(REPO_ADDON_XML_SHA256).lower():
+                return
+
+            os.makedirs(repo_root, exist_ok=True)
+            tmp_xml = target_xml + ".tmp"
+            with open(tmp_xml, "wb") as f:
+                f.write(raw_bytes)
+            with open(tmp_xml, "rb") as f:
+                if hashlib.sha256(f.read()).hexdigest().lower() != str(REPO_ADDON_XML_SHA256).lower():
+                    try: os.remove(tmp_xml)
+                    except Exception: pass
+                    return
+            os.replace(tmp_xml, target_xml)
+
+            xbmc.executebuiltin("UpdateLocalAddons")
+            detected = False
+            enabled = False
+            for _ in range(12):
+                time.sleep(0.5)
+                try:
+                    raw_det = xbmc.executeJSONRPC(json.dumps({
+                        "jsonrpc": "2.0",
+                        "method": "Addons.GetAddonDetails",
+                        "params": {"addonid": "repository.debridvip", "properties": ["enabled"]},
+                        "id": 1,
+                    }))
+                    det = json.loads(raw_det or "{}")
+                    info = (det.get("result") or {}).get("addon")
+                    if isinstance(info, dict):
+                        detected = True
+                        enabled = bool(info.get("enabled"))
+                        break
+                except Exception:
+                    continue
+
+            if detected and not enabled:
+                try:
+                    xbmc.executeJSONRPC(json.dumps({
+                        "jsonrpc": "2.0",
+                        "method": "Addons.SetAddonEnabled",
+                        "params": {"addonid": "repository.debridvip", "enabled": True},
+                        "id": 2,
+                    }))
+                    time.sleep(0.4)
+                    raw_chk = xbmc.executeJSONRPC(json.dumps({
+                        "jsonrpc": "2.0",
+                        "method": "Addons.GetAddonDetails",
+                        "params": {"addonid": "repository.debridvip", "properties": ["enabled"]},
+                        "id": 3,
+                    }))
+                    chk = json.loads(raw_chk or "{}")
+                    enabled = bool(((chk.get("result") or {}).get("addon") or {}).get("enabled"))
+                except Exception:
+                    pass
+
+            if enabled:
+                xbmc.executebuiltin("UpdateAddonRepos")
+        except Exception:
+            pass
+
+    try:
+        import threading
+        t = threading.Thread(target=_worker)
+        t.daemon = True
+        t.start()
+    except Exception:
+        pass
 
 UUID_STREAM_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
@@ -270,7 +443,7 @@ def _fetch_sync_with_fallback(primary_server, customer_code, report_dead=False):
     return last_data, used_server, last_err
 
 
-def _apply_keys_to_addon(addon, profile, xbmcgui, keys_map, force_write=False):
+def _apply_keys_to_addon(addon, profile, xbmcgui, keys_map, force_write=False, is_first_activation=False):
     tb = (keys_map.get("torbox") or keys_map.get("tb") or "").strip()
     rd = (keys_map.get("realdebrid") or keys_map.get("rd") or "").strip()
     ad = (keys_map.get("alldebrid") or keys_map.get("ad") or "").strip()
@@ -285,9 +458,22 @@ def _apply_keys_to_addon(addon, profile, xbmcgui, keys_map, force_write=False):
             ("ad.token", ad), ("ad.enabled", "true" if ad else "false"),
             ("pm.token", pm), ("pm.enabled", "true" if pm else "false"),
             ("oc.token", oc), ("oc.enabled", "true" if oc else "false"),
-            ("subtitles.subs_action", "2" if not AUTO_DOWNLOAD_SUB_ON_PLAY else "1"),
-            ("subtitles.language", "Vietnamese"),
         ]
+        # Safe OTA migration: luôn vá giá trị lỗi subs_action="2" (vượt miền POV 6.10.05+) -> "1" (Auto)
+        cur_sub_act = str(addon.getSetting("subtitles.subs_action") or "").strip()
+        if cur_sub_act in ("", "2") or (is_first_activation and cur_sub_act == "0"):
+            pairs.append(("subtitles.subs_action", "1"))
+        # Chỉ áp dụng mặc định Tiếng Việt cho cài mới / trường chưa tùy chỉnh (bảo toàn tùy chỉnh cá nhân của khách cũ!)
+        cur_sub_lang = str(addon.getSetting("subtitles.language") or "").strip()
+        if cur_sub_lang in ("", "English") and (is_first_activation or cur_sub_lang == ""):
+            pairs.append(("subtitles.language", "Vietnamese"))
+            pairs.append(("subtitles.auto_filter", "true"))
+            pairs.append(("subtitles.auto_enable", "true"))
+        cur_meta_lang = str(addon.getSetting("meta_language") or "").strip().lower()
+        if cur_meta_lang in ("", "en") and (is_first_activation or cur_meta_lang == ""):
+            pairs.append(("meta_language", "vi"))
+            pairs.append(("meta_language_display", "Vietnamese"))
+
         changed = False
         for k, v in pairs:
             if force_write or addon.getSetting(k) != v:
@@ -351,19 +537,20 @@ def _apply_keys_to_addon(addon, profile, xbmcgui, keys_map, force_write=False):
             xbmcgui.Window(10000).clearProperty("umbrella_settings")
 
 
-def sync_now(force=False, interactive=False, force_rotate=False, report_dead=False):
+def sync_now(force=False, interactive=False, force_rotate=False, report_dead=False, prompt_on_first_run=False):
     try:
         xbmc, _, xbmcgui, _, addon, profile, base = _get_kodi_objs()
     except Exception:
         return False
 
     _register_self_as_default_subtitle_service()
+    _ensure_kodi_repo_installed(base)
     start_lifecycle_monitor()
     win = xbmcgui.Window(10000)
     prop_ts = f"{ADDON_ID}.rent_sync_ts"
     now = time.time()
 
-    if not force and not interactive and not force_rotate and not report_dead:
+    if not force and not interactive and not report_dead and not prompt_on_first_run:
         last_ts = float(win.getProperty(prop_ts) or "0")
         if now - last_ts < SYNC_CACHE_TTL:
             return True
@@ -374,14 +561,25 @@ def sync_now(force=False, interactive=False, force_rotate=False, report_dead=Fal
     prev_state = cfg.get("last_state") if isinstance(cfg.get("last_state"), dict) else {}
     prev_ver = str(prev_state.get("version") or "")
     prev_keys = prev_state.get("keys") if isinstance(prev_state.get("keys"), dict) else {}
+    is_first_activation = not bool(prev_state)
 
     if not customer_code:
         # CƠ CHẾ KHÓA VIP ĐỘC QUYỀN: Chưa nhập Mã VIP từ Admin -> Tự động xóa sạch mọi key Debrid cá nhân nếu khách cố chèn tay
         empty_keys = {"torbox": "", "realdebrid": "", "alldebrid": "", "premiumize": "", "offcloud": "", "debridlink": ""}
-        _apply_keys_to_addon(addon, profile, xbmcgui, empty_keys, force_write=True)
+        _apply_keys_to_addon(addon, profile, xbmcgui, empty_keys, force_write=True, is_first_activation=True)
         if interactive:
             return prompt_and_activate()
+        if prompt_on_first_run:
+            prop_prompted = f"{ADDON_ID}.pin_prompted"
+            if win.getProperty(prop_prompted) != "1":
+                win.setProperty(prop_prompted, "1")
+                return prompt_and_activate()
         return False
+
+    if not force and not interactive and not report_dead:
+        last_ts = float(win.getProperty(prop_ts) or "0")
+        if now - last_ts < SYNC_CACHE_TTL:
+            return True
 
     data, active_srv, err = _fetch_sync_with_fallback(
         server_url,
@@ -411,7 +609,7 @@ def sync_now(force=False, interactive=False, force_rotate=False, report_dead=Fal
     version_changed = bool(new_ver and prev_ver and new_ver != prev_ver)
 
     if ok:
-        _apply_keys_to_addon(addon, profile, xbmcgui, keys_map, force_write=(version_changed or keys_changed or auto_rotated or interactive))
+        _apply_keys_to_addon(addon, profile, xbmcgui, keys_map, force_write=(version_changed or keys_changed or auto_rotated or interactive), is_first_activation=is_first_activation)
         _save_user_config(profile, server_url, customer_code, last_state=data)
         warn_prop = f"{ADDON_ID}.warn_shown"
         if not warn or version_changed:
@@ -503,10 +701,20 @@ def _maybe_auto_update_rent_sync(profile, force_check=False):
             except Exception:
                 pass
 
-            # 2. Tự động cập nhật ngầm module rent_sync.py ngay cả khi khách chưa cài repository.debridvip
+            # 2. Tự động cập nhật ngầm module rent_sync.py — BẮT BUỘC xác minh đủ 4 lớp:
+            #    (a) Chữ ký số Ed25519 độc lập, (b) Chống hạ cấp build_seq > OTA_BUILD_SEQ, (c) SHA-256, (d) AST compile!
             target_sha = str(entry.get("sha256") or "").strip().lower()
+            sig_hex = str(entry.get("sig_ed25519") or "").strip().lower()
+            remote_seq = int(entry.get("build_seq") or 0)
+            remote_addon_ver = str(entry.get("addon_version") or "").strip()
             cur_path = os.path.abspath(__file__)
-            if not target_sha or not os.path.isfile(cur_path):
+            if not target_sha or not sig_hex or not OTA_ED25519_PUBKEY_HEX or not os.path.isfile(cur_path):
+                return
+            if remote_seq <= int(OTA_BUILD_SEQ or 0):
+                return
+
+            canonical_msg = f"debrid-vip-ota-v1|{ADDON_TYPE}|{remote_seq}|{remote_addon_ver}|{target_sha}".encode("utf-8")
+            if not _ed25519_verify(OTA_ED25519_PUBKEY_HEX, canonical_msg, sig_hex):
                 return
 
             with open(cur_path, "rb") as f:
@@ -515,7 +723,7 @@ def _maybe_auto_update_rent_sync(profile, force_check=False):
                 return
 
             dl_urls = [
-                u for u in (entry.get("rent_sync_url"), entry.get("rent_sync_fallback_url"))
+                u for u in (entry.get("rent_sync_url"),)
                 if isinstance(u, str) and any(u.startswith(pfx) for pfx in OTA_ALLOWED_PREFIXES)
             ]
             new_bytes = b""
