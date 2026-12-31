@@ -40,7 +40,7 @@ OTA_ALLOWED_PREFIXES = (
     "https://kodi.399688.xyz/ota/",
 )
 OTA_ED25519_PUBKEY_HEX = '4e0947b8276dfa2cceb28b55b07de1cf3640b33e661b4cfce0e21645fbcc03d0'
-OTA_BUILD_SEQ = 2612271012
+OTA_BUILD_SEQ = 2612310908
 REPO_ADDON_XML_SHA256 = '20fc10968db718380184096db46783d275bbf94af8ac22e29ba076c3bac0ff3d'
 OTA_CHECK_INTERVAL_SEC = 30 * 60
 _OTA_LOCK = threading.Lock()
@@ -275,6 +275,53 @@ def _register_self_as_default_subtitle_service():
         pass
 
 
+def _compute_keys_fingerprint(keys_map):
+    """Chỉ tính dấu vân tay SHA-256 rút gọn để nhận biết đổi key mà KHÔNG lưu raw API key thừa ra đĩa."""
+    if not isinstance(keys_map, dict):
+        return ""
+    pairs = []
+    for k in sorted(keys_map.keys()):
+        v = str(keys_map.get(k) or "").strip()
+        if v:
+            pairs.append(f"{str(k).strip().lower()}={v}")
+    if not pairs:
+        return ""
+    return hashlib.sha256("|".join(pairs).encode("utf-8", errors="ignore")).hexdigest()[:16]
+
+
+def _sanitize_last_state(state_obj):
+    """SEC-V1: Lọc nghiêm ngặt theo schema kiểu nguyên thủy — tuyệt đối không lưu raw keys hay dict lồng nhau xuống đĩa."""
+    if not isinstance(state_obj, dict):
+        return None
+    safe = {}
+    for k in ("ok", "device_locked"):
+        if k in state_obj:
+            safe[k] = bool(state_obj[k])
+    for k in ("code_build", "created_at", "expires_at", "days_left"):
+        if k in state_obj:
+            try:
+                safe[k] = int(float(state_obj[k]))
+            except Exception:
+                pass
+    for k in ("status", "version", "username", "note", "created_date", "expires_date", "warning", "message", "new_server_url"):
+        if k in state_obj and isinstance(state_obj[k], str):
+            safe[k] = state_obj[k][:320]
+    if isinstance(state_obj.get("services"), list):
+        safe["services"] = [
+            str(s).strip().lower()[:24]
+            for s in state_obj["services"]
+            if isinstance(s, str) and s.strip()
+        ][:10]
+    if "keys" in state_obj:
+        # Khi payload có trường keys (kể cả keys={}) -> cập nhật lại keys_fp theo thực tế hoặc xóa keys_fp cũ!
+        fp = _compute_keys_fingerprint(state_obj["keys"]) if isinstance(state_obj["keys"], dict) else ""
+        if fp:
+            safe["keys_fp"] = fp
+    elif isinstance(state_obj.get("keys_fp"), str) and re.fullmatch(r"[0-9a-f]{16}", state_obj["keys_fp"].strip()):
+        safe["keys_fp"] = state_obj["keys_fp"].strip()
+    return safe
+
+
 def _load_config(profile, base):
     cfg = {"server_url": DEFAULT_PRIMARY_SERVER, "customer_code": ""}
     preset_path = os.path.join(base, "debrid_cloud_config.json")
@@ -291,20 +338,42 @@ def _load_config(profile, base):
         except Exception:
             pass
     user_path = os.path.join(profile, "debrid_cloud_user.json")
+    need_migrate_clean = False
+    clean_st_for_mig = None
+    orig_mtime_ns = 0
     if os.path.exists(user_path):
         try:
+            try:
+                orig_mtime_ns = os.stat(user_path).st_mtime_ns
+            except Exception:
+                orig_mtime_ns = 0
             with open(user_path, "r", encoding="utf-8") as f:
                 u = json.load(f)
-                if u.get("server_url"):
-                    cfg["server_url"] = u["server_url"]
-                if "customer_code" in u and u["customer_code"]:
-                    cfg["customer_code"] = u["customer_code"]
-                if "last_state" in u and isinstance(u["last_state"], dict):
-                    cfg["last_state"] = u["last_state"]
+            if u.get("server_url"):
+                cfg["server_url"] = u["server_url"]
+            if "customer_code" in u and u["customer_code"]:
+                cfg["customer_code"] = u["customer_code"]
+            if "last_state" in u and isinstance(u["last_state"], dict):
+                had_raw_keys = isinstance(u["last_state"].get("keys"), dict) and any(
+                    str(v or "").strip() for v in u["last_state"]["keys"].values()
+                )
+                clean_st = _sanitize_last_state(u["last_state"])
+                cfg["last_state"] = clean_st
+                if had_raw_keys or "keys" in u["last_state"]:
+                    need_migrate_clean = True
+                    clean_st_for_mig = clean_st
         except Exception:
             pass
     cleaned = _clean_srv(cfg.get("server_url")) or DEFAULT_PRIMARY_SERVER
     cfg["server_url"] = cleaned
+    # SEC-V1 Migration: ghi đè SAU khi đã đóng handle + kiểm tra mtime_ns chống ghi đè snapshot mới từ tiến trình khác!
+    if need_migrate_clean:
+        try:
+            cur_mtime_ns = os.stat(user_path).st_mtime_ns if os.path.exists(user_path) else 0
+            if orig_mtime_ns == 0 or cur_mtime_ns == orig_mtime_ns:
+                _save_user_config(profile, cleaned, cfg.get("customer_code") or "", last_state=clean_st_for_mig)
+        except Exception:
+            pass
     return cfg
 
 
@@ -312,12 +381,19 @@ def _save_user_config(profile, server_url, customer_code, last_state=None):
     user_path = os.path.join(profile, "debrid_cloud_user.json")
     data = {"server_url": _clean_srv(server_url) or DEFAULT_PRIMARY_SERVER, "customer_code": customer_code.strip().lower()}
     if last_state is not None:
-        data["last_state"] = last_state
+        data["last_state"] = _sanitize_last_state(last_state)
+    tmp_path = f"{user_path}.tmp.{os.getpid()}.{int(time.time() * 1000)}"
     try:
-        with open(user_path, "w", encoding="utf-8") as f:
+        os.makedirs(profile, exist_ok=True)
+        with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, user_path)
     except Exception:
-        pass
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
 
 
 def get_customer_code():
@@ -327,6 +403,54 @@ def get_customer_code():
         return (cfg.get("customer_code") or "").strip()
     except Exception:
         return ""
+
+
+def _ensure_vip_subtitle_access():
+    """SEC-V1: Khóa chặt phụ đề VIP khi chưa nhập PIN hoặc hết hạn/bị khóa/đổi PIN; tự kiểm tra lại 1 lần (TTL 45s) nếu khách vừa gia hạn!"""
+    try:
+        _, _, _, _, _, profile, base = _get_kodi_objs()
+        cfg = _load_config(profile, base)
+    except Exception:
+        return False, "", "no_kodi"
+    pin_code = (cfg.get("customer_code") or "").strip().lower()
+    if not pin_code:
+        return False, "", "no_pin"
+    last_st = cfg.get("last_state") if isinstance(cfg.get("last_state"), dict) else {}
+    now_ms = int(time.time() * 1000)
+    try:
+        exp_ms = int(float(last_st.get("expires_at") or 0))
+    except Exception:
+        exp_ms = 0
+    state_user = str(last_st.get("username") or "").strip().lower()
+    # Chỉ tin cache cục bộ khi khớp ĐÚNG PIN hiện tại, không bị device_locked, và có hạn dùng tương lai rõ ràng!
+    if (
+        last_st.get("ok") is True
+        and not last_st.get("device_locked")
+        and state_user == pin_code
+        and exp_ms > now_ms
+    ):
+        return True, pin_code, "active"
+    # Nếu chưa có last_state, vừa đổi PIN khác, thiếu hạn dùng hoặc đang expired/locked -> kiểm tra server (tôn trọng SYNC_CACHE_TTL=45s)
+    try:
+        if sync_now(force=False, interactive=False):
+            cfg2 = _load_config(profile, base)
+            st2 = cfg2.get("last_state") if isinstance(cfg2.get("last_state"), dict) else {}
+            try:
+                exp2 = int(float(st2.get("expires_at") or 0))
+            except Exception:
+                exp2 = 0
+            st2_user = str(st2.get("username") or "").strip().lower()
+            if (
+                st2.get("ok") is True
+                and not st2.get("device_locked")
+                and st2_user == pin_code
+                and exp2 > now_ms
+            ):
+                return True, pin_code, "active"
+            return False, pin_code, str(st2.get("status") or "inactive")
+    except Exception:
+        pass
+    return False, pin_code, str(last_st.get("status") or "inactive")
 
 
 def _http_get_verified_json(url, timeout=8):
@@ -588,7 +712,7 @@ def sync_now(force=False, interactive=False, force_rotate=False, report_dead=Fal
     customer_code = (cfg.get("customer_code") or "").strip().lower()
     prev_state = cfg.get("last_state") if isinstance(cfg.get("last_state"), dict) else {}
     prev_ver = str(prev_state.get("version") or "")
-    prev_keys = prev_state.get("keys") if isinstance(prev_state.get("keys"), dict) else {}
+    prev_fp = str(prev_state.get("keys_fp") or "") or _compute_keys_fingerprint(prev_state.get("keys"))
     is_first_activation = not bool(prev_state)
 
     if not customer_code:
@@ -633,7 +757,8 @@ def sync_now(force=False, interactive=False, force_rotate=False, report_dead=Fal
     new_ver = str(data.get("version") or "")
     days_left = data.get("days_left", "")
     auto_rotated = bool(data.get("auto_rotated"))
-    keys_changed = bool(prev_keys and keys_map != prev_keys)
+    new_fp = _compute_keys_fingerprint(keys_map)
+    keys_changed = bool(prev_fp and new_fp and new_fp != prev_fp)
     version_changed = bool(new_ver and prev_ver and new_ver != prev_ver)
 
     if ok:
@@ -1131,9 +1256,6 @@ def get_shared_debrid_keys():
             try:
                 with open(u_file, "r", encoding="utf-8") as f:
                     u_data = json.load(f)
-                last_st = u_data.get("last_state") or {}
-                if last_st.get("ok") and isinstance(last_st.get("keys"), dict):
-                    _merge_dict(last_st["keys"])
                 if not any(merged.values()) and u_data.get("customer_code"):
                     srv = _clean_srv(u_data.get("server_url")) or DEFAULT_PRIMARY_SERVER
                     d_sync, _, _ = _fetch_sync_with_fallback(srv, u_data["customer_code"])
@@ -1533,12 +1655,18 @@ def _http_get_bytes(url, extra_headers=None, timeout=10):
             return resp.read()
     except Exception:
         pass
+    # SEC-V1: Chỉ gọi /sub-proxy dự phòng khi đã kích hoạt PIN VIP hợp lệ (không bọc đúp URL đã có /sub-proxy!)
     try:
-        proxy_url = f"{DEFAULT_PRIMARY_SERVER}/sub-proxy?url=" + urllib.parse.quote(u, safe="")
-        import requests
-        r2 = requests.get(proxy_url, headers={"User-Agent": BROWSER_UA}, timeout=timeout, verify=False)
-        if 200 <= r2.status_code < 300 and r2.content:
-            return r2.content
+        pin_for_proxy = get_customer_code().strip().lower()
+        if pin_for_proxy and "/sub-proxy" not in u:
+            proxy_url = (
+                f"{DEFAULT_PRIMARY_SERVER}/{urllib.parse.quote(pin_for_proxy, safe='')}/sub-proxy?url="
+                + urllib.parse.quote(u, safe="")
+            )
+            import requests
+            r2 = requests.get(proxy_url, headers={"User-Agent": BROWSER_UA}, timeout=timeout, verify=True)
+            if 200 <= r2.status_code < 300 and r2.content:
+                return r2.content
     except Exception:
         pass
     return b""
@@ -1828,6 +1956,11 @@ def _fetch_stremio_subtitles_list(imdb_id="", tmdb_id="", mtype="movie", season=
     import random
     import threading
 
+    # SEC-V1: Chặn tuyệt đối dùng chùa phụ đề khi chưa nhập Mã PIN VIP (hoặc tài khoản hết hạn/bị khóa) -> 0 request ra ngoài!
+    vip_allowed, pin_code, _ = _ensure_vip_subtitle_access()
+    if not vip_allowed or not pin_code:
+        return []
+
     s_imdb = str(imdb_id or "").strip()
     s_tmdb = str(tmdb_id or "").replace("tmdb:", "").strip()
     if s_imdb and s_imdb.isdigit() and not s_tmdb:
@@ -1854,13 +1987,8 @@ def _fetch_stremio_subtitles_list(imdb_id="", tmdb_id="", mtype="movie", season=
         else:
             sub_path = f"/subtitles/movie/{s_imdb}.json"
 
-        pin_code = get_customer_code()
-        if pin_code:
-            stremio_targets.append(f"{DEFAULT_PRIMARY_SERVER}/{pin_code}/aio{sub_path}")
-        else:
-            stremio_targets.append(f"{DEFAULT_PRIMARY_SERVER}{sub_path}")
-        if AIO_SUB_WORKER and AIO_SUB_WORKER != DEFAULT_PRIMARY_SERVER:
-            stremio_targets.append(f"{AIO_SUB_WORKER}{sub_path}")
+        # Chỉ gọi cổng AIO đã xác thực PIN của chính khách VIP trên 399688.xyz (đã gỡ bỏ hoàn toàn nhánh không PIN & AIO_SUB_WORKER cũ!)
+        stremio_targets.append(f"{DEFAULT_PRIMARY_SERVER}/{pin_code}/aio{sub_path}")
         stremio_targets.append(f"https://opensubtitles-v3.strem.io{sub_path}")
         if SUBDL_UPSTREAMS:
             stremio_targets.append(f"{random.choice(SUBDL_UPSTREAMS)}{sub_path}")
@@ -2581,6 +2709,21 @@ def handle_kodi_subtitle_module(argv=None):
 
     sub_save_dir = xbmcvfs.translatePath(f"special://userdata/addon_data/{ADDON_ID}/subtitles_selected/")
     os.makedirs(sub_save_dir, exist_ok=True)
+
+    # SEC-V1: Khóa chặt trình chọn Phụ đề VIP khi chưa nhập PIN kích hoạt trong POV (hoặc gói hết hạn/tạm khóa) -> 0 request ra ngoài!
+    vip_ok, _, vip_reason = _ensure_vip_subtitle_access()
+    if not vip_ok:
+        notice_txt = (
+            "Phụ đề VIP yêu cầu nhập Mã PIN kích hoạt trong POV"
+            if vip_reason == "no_pin"
+            else "Gói VIP đã hết hạn hoặc tạm khóa — vui lòng gia hạn để dùng Phụ đề VIP"
+        )
+        try:
+            xbmcgui.Dialog().notification("Phụ đề VIP", notice_txt, xbmcgui.NOTIFICATION_WARNING, 4000)
+        except Exception:
+            pass
+        xbmcplugin.endOfDirectory(handle)
+        return True
 
     if action in ("subvip_download", "download"):
         sub_url = params.get("url", "")
